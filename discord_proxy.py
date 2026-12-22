@@ -20,6 +20,7 @@ import sys
 import time
 
 HOST = "127.0.0.1"
+FROZEN = getattr(sys, "frozen", False)  # .exe olarak mi calisiyor?
 DOMAINS = (
     "discord.com", "discord.gg", "discordapp.com", "discordapp.net",
     "discord.media", "discordcdn.com", "discord.dev", "discord.new",
@@ -390,14 +391,38 @@ def open_browser(port):
     log("Chrome/Edge bulunamadi; tarayicida proxy'yi elle ayarla.")
 
 
+async def already_running(port):
+    """Portu kullanan program bu proxy mi?"""
+    try:
+        reader, writer = await asyncio.open_connection(HOST, port)
+        try:
+            writer.write(b"GET /proxy.pac HTTP/1.1\r\n\r\n")
+            await writer.drain()
+            reply = await asyncio.wait_for(reader.read(-1), TIMEOUT)
+        finally:
+            await close(writer)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    return b"FindProxyForURL" in reply and b"discord.com" in reply
+
+
 async def main():
     parser = argparse.ArgumentParser(description="Discord icin yerel proxy")
     parser.add_argument("--port", type=int, default=8881)
     parser.add_argument("--open", action="store_true", help="Discord'u tarayicida ac")
     parser.add_argument("--test", action="store_true", help="baglantilari sina ve cik")
     args = parser.parse_args()
+    if FROZEN and len(sys.argv) == 1:  # .exe'ye cift tiklandi
+        args.open = True
 
-    server = await asyncio.start_server(handle, HOST, 0 if args.test else args.port)
+    try:
+        server = await asyncio.start_server(handle, HOST, 0 if args.test else args.port)
+    except OSError:
+        if args.open and await already_running(args.port):
+            log("Proxy zaten acik; Discord penceresi aciliyor.")
+            open_browser(args.port)
+            return 0
+        raise
     port = server.sockets[0].getsockname()[1]
     if args.test:
         print(f"Python {sys.version.split()[0]}, {sys.platform}")
@@ -415,4 +440,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except OSError as exc:
-        sys.exit(f"Baslatilamadi (port kullanimda olabilir, --port dene): {exc}")
+        print(f"Baslatilamadi (port kullanimda olabilir, --port dene): {exc}")
+        if FROZEN and len(sys.argv) == 1:
+            input("Kapatmak icin Enter'a bas...")
+        sys.exit(1)

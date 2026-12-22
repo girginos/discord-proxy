@@ -1,0 +1,13 @@
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=(1, 1, 0, 0), prodvers=(1, 1, 0, 0)),
+  kids=[
+    StringFileInfo([StringTable('041F04B0', [
+      StringStruct('FileDescription', 'Discord icin yerel proxy (resmi Discord uygulamasi degildir)'),
+      StringStruct('FileVersion', '1.1.0'),
+      StringStruct('InternalName', 'discord-proxy'),
+      StringStruct('OriginalFilename', 'discord-proxy.exe'),
+      StringStruct('ProductName', 'discord-proxy'),
+      StringStruct('ProductVersion', '1.1.0')])]),
+    VarFileInfo([VarStruct('Translation', [0x041F, 1200])])
+  ]
+)
