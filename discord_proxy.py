@@ -7,12 +7,13 @@
 Kullanim:
   python discord_proxy.py          proxy'yi baslat
   python discord_proxy.py --open   proxy'yi baslat ve Discord'u tarayicida ac
-  python discord_proxy.py --test   baglantilari sina ve cik
+  python discord_proxy.py --test   baglantilari sina, her yontemi ayri ayri raporla ve cik
 """
 import argparse
 import asyncio
 import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -31,8 +32,10 @@ DOH = (
     ("8.8.8.8", "dns.google", "/resolve"),
     ("1.0.0.1", "cloudflare-dns.com", "/dns-query"),
 )
-STRATEGIES = ("tls-kayit", "tcp-bolme", "tls-kayit+tcp", "kucuk-parca")
+STRATEGIES = ("tls-kayit", "tcp-bolme", "tls-kayit+tcp", "kucuk-parca",
+              "ters-sira", "ters-sira+tls", "oob", "oob+tls")
 TIMEOUT = 8
+REPLY_TIMEOUT = 5  # bir yontemin cevabini bekleme suresi
 
 dns_cache = {}
 best = 0  # en son calisan strateji
@@ -93,8 +96,16 @@ async def resolve(host):
 
 # --- ClientHello parcalama -------------------------------------------------
 
+class Unreachable(OSError):
+    """TCP baglantisi bile kurulamadi: sorun alan adi filtresi degil, IP."""
+
+
 def fragment(record, host, strategy):
-    """ClientHello'yu alan adinin ortasindan bol; TCP parcalarini dondur."""
+    """ClientHello'yu alan adinin ortasindan bol; (parca, gonderim) listesi dondur.
+
+    Gonderim: "" normal, "ttl" ilk kopyasi yolda dusen paket, "oob" sonuna
+    sunucunun yok saydigi acil (urgent) bir bayt eklenmis paket.
+    """
     header, body = record[:3], record[5:]
     pos = body.find(host.encode())
     cut = pos + len(host) // 2 if pos >= 0 else len(body) // 2
@@ -102,52 +113,110 @@ def fragment(record, host, strategy):
     def rec(data):
         return header + len(data).to_bytes(2, "big") + data
 
+    if strategy == "yalin":  # yalnizca teshis icin: hic bolmeden
+        return [(record, "")]
     if strategy == "tls-kayit":
-        return [rec(body[:cut]) + rec(body[cut:])]
+        return [(rec(body[:cut]) + rec(body[cut:]), "")]
     if strategy == "tcp-bolme":
-        return [record[:1], record[1:cut + 5], record[cut + 5:]]
+        return [(record[:1], ""), (record[1:cut + 5], ""), (record[cut + 5:], "")]
     if strategy == "tls-kayit+tcp":
-        return [rec(body[:cut]), rec(body[cut:])]
-    # kucuk-parca: alan adi cevresini 2 baytlik TLS kayitlarina ayir
-    start, end = max(cut - 12, 1), min(cut + 12, len(body))
-    return ([rec(body[:start])]
-            + [rec(body[i:min(i + 2, end)]) for i in range(start, end, 2)]
-            + ([rec(body[end:])] if end < len(body) else []))
+        return [(rec(body[:cut]), ""), (rec(body[cut:]), "")]
+    if strategy == "kucuk-parca":
+        # alan adi cevresini 2 baytlik TLS kayitlarina ayir
+        start, end = max(cut - 12, 1), min(cut + 12, len(body))
+        chunks = ([body[:start]]
+                  + [body[i:min(i + 2, end)] for i in range(start, end, 2)]
+                  + [body[end:]])
+        return [(rec(c), "") for c in chunks if c]
+
+    mode = "ttl" if strategy.startswith("ters-sira") else "oob"
+    data, middle = record, cut + 5
+    if strategy.endswith("+tls"):
+        data = rec(body[:cut]) + rec(body[cut:])
+    return [(data[:1], mode), (data[1:middle], mode), (data[middle:], "")]
+
+
+async def send_pieces(sock, pieces):
+    loop = asyncio.get_running_loop()
+    for i, (data, mode) in enumerate(pieces):
+        if mode == "ttl":
+            # Paket ilk yonlendiricide duser; isletim sistemi onu sonraki
+            # parcadan sonra yeniden yollar. Filtre veriyi ters sirada gorur.
+            ttl = sock.getsockopt(socket.IPPROTO_IP, socket.IP_TTL)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 1)
+            try:
+                await loop.sock_sendall(sock, data)
+            finally:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
+        elif mode == "oob":
+            sock.send(data + b"a", socket.MSG_OOB)
+            await asyncio.sleep(0.02)
+        else:
+            await loop.sock_sendall(sock, data)
+            if i < len(pieces) - 1:
+                await asyncio.sleep(0.02)
 
 
 async def try_connect(ip, port, pieces):
-    reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), TIMEOUT)
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     try:
-        for i, piece in enumerate(pieces):
-            if i:
-                await asyncio.sleep(0.02)
-            writer.write(piece)
-            await writer.drain()
-        first = await asyncio.wait_for(reader.read(65536), TIMEOUT)
-        if not first or first[0] != 0x16:  # gercek bir ServerHello bekliyoruz
-            raise ConnectionResetError("baglanti engellendi")
+        try:
+            await asyncio.wait_for(loop.sock_connect(sock, (ip, port)), REPLY_TIMEOUT)
+        except (OSError, asyncio.TimeoutError) as exc:
+            raise Unreachable(f"{ip} adresine ulasilamiyor") from exc
+        await send_pieces(sock, pieces)
+        reader, writer = await asyncio.open_connection(sock=sock)
+    except BaseException:
+        sock.close()
+        raise
+    try:
+        first = await asyncio.wait_for(reader.read(65536), REPLY_TIMEOUT)
+        if not first:
+            raise ConnectionResetError("baglanti kapatildi")
+        if first[0] != 0x16:  # gercek bir ServerHello bekliyoruz
+            raise OSError("sunucu paketi reddetti")
         return reader, writer, first
     except BaseException:
         await close(writer)
         raise
 
 
+def reason(exc):
+    if isinstance(exc, Unreachable):
+        return str(exc)
+    if isinstance(exc, asyncio.TimeoutError):
+        return "cevap gelmedi"
+    if isinstance(exc, ConnectionError):
+        return "baglanti sifirlandi"
+    return str(exc)
+
+
 async def connect_discord(host, port, record):
     """Calisan yontemi bulana kadar sirayla dene, bulunca hatirla."""
     global best
     ips = await resolve(host)
-    error = None
+    dead, errors = set(), []
     for n in range(len(STRATEGIES)):
         index = (best + n) % len(STRATEGIES)
         name = STRATEGIES[index]
-        try:
-            result = await try_connect(ips[n % len(ips)], port, fragment(record, host, name))
-            best = index
-            return (*result, name)
-        except (OSError, asyncio.TimeoutError) as exc:
-            error = exc
-            log(f"  {host}: {name} olmadi ({type(exc).__name__})")
-    raise OSError(f"{host}: hicbir yontem calismadi ({error})")
+        while alive := [ip for ip in ips if ip not in dead]:
+            ip = alive[n % len(alive)]
+            try:
+                result = await try_connect(ip, port, fragment(record, host, name))
+                best = index
+                return (*result, name)
+            except Unreachable:
+                dead.add(ip)
+            except (OSError, asyncio.TimeoutError) as exc:
+                errors.append(reason(exc))
+                log(f"  {host}: {name} olmadi ({reason(exc)})")
+                break
+        if not alive:
+            raise OSError(f"{host}: IP adreslerine ulasilamiyor; IP engeli olabilir")
+    raise OSError(f"{host}: hicbir yontem calismadi ({', '.join(sorted(set(errors)))})")
 
 
 # --- Proxy -----------------------------------------------------------------
@@ -233,6 +302,53 @@ async def probe(port, host, request):
         await close(writer)
 
 
+async def handshake(host, ip, strategy):
+    """Tek bir yontemle, sertifikayi dogrulayarak tam TLS el sikismasi yap."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = ssl.create_default_context().wrap_bio(incoming, outgoing, server_hostname=host)
+    try:
+        tls.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    reader, writer, data = await try_connect(
+        ip, 443, fragment(outgoing.read(), host, strategy))
+    try:
+        while True:
+            incoming.write(data)
+            try:
+                tls.do_handshake()
+                return
+            except ssl.SSLWantReadError:
+                pass
+            if pending := outgoing.read():
+                writer.write(pending)
+                await writer.drain()
+            data = await asyncio.wait_for(reader.read(65536), REPLY_TIMEOUT)
+            if not data:
+                raise ConnectionResetError
+    finally:
+        await close(writer)
+
+
+async def diagnose():
+    """Her yontemi ayri ayri dene; hata bildirimlerinde bu tablo yeterli."""
+    for host in ("discord.com", "gateway.discord.gg"):
+        try:
+            ips = await resolve(host)
+        except OSError as exc:
+            print(f"{host}: {exc}")
+            continue
+        print(f"{host} -> {', '.join(ips)}")
+        for name in ("yalin", *STRATEGIES):
+            started = time.monotonic()
+            try:
+                await handshake(host, ips[0], name)
+                result = f"CALISTI ({time.monotonic() - started:.1f} sn)"
+            except (OSError, asyncio.TimeoutError) as exc:
+                result = f"olmadi: {reason(exc)}"
+            print(f"  {name:14} {result}", flush=True)
+
+
 async def run_tests(port):
     def get(host, path):
         return (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n"
@@ -249,7 +365,7 @@ async def run_tests(port):
     passed = True
     for label, host, request, want in cases:
         try:
-            status = await asyncio.wait_for(probe(port, host, request), 45)
+            status = await asyncio.wait_for(probe(port, host, request), 60)
         except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
             status = f"{type(exc).__name__}: {exc}"
         good = f" {want}" in status
@@ -284,6 +400,8 @@ async def main():
     server = await asyncio.start_server(handle, HOST, 0 if args.test else args.port)
     port = server.sockets[0].getsockname()[1]
     if args.test:
+        print(f"Python {sys.version.split()[0]}, {sys.platform}")
+        await diagnose()
         return 0 if await run_tests(port) else 1
     log(f"Proxy hazir: {HOST}:{port}  (durdurmak icin Ctrl+C)")
     if args.open:
