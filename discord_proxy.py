@@ -383,12 +383,16 @@ def open_browser(port):
             exe = os.path.join(root, sub)
             if os.path.exists(exe):
                 profile = os.path.join(os.path.expanduser("~"), ".discord-proxy-profil")
-                subprocess.Popen([
-                    exe, f"--user-data-dir={profile}",
-                    f"--proxy-pac-url=http://{HOST}:{port}/proxy.pac",
-                    "--no-first-run", "--app=https://discord.com/app"])
-                return
+                try:
+                    subprocess.Popen([
+                        exe, f"--user-data-dir={profile}",
+                        f"--proxy-pac-url=http://{HOST}:{port}/proxy.pac",
+                        "--no-first-run", "--app=https://discord.com/app"])
+                    return True
+                except OSError as exc:
+                    log("Tarayici acilamadi:", exc)
     log("Chrome/Edge bulunamadi; tarayicida proxy'yi elle ayarla.")
+    return False
 
 
 async def already_running(port):

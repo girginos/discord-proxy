@@ -1,18 +1,18 @@
 # Discord Proxy
 
-Discord'un DNS ve SNI filtrelemesiyle engellendiği ağlarda, Discord'u tarayıcıda açan küçük bir yerel proxy. Tek dosya Python, harici kütüphane yok.
+Discord'un DNS ve SNI filtrelemesiyle engellendiği ağlarda, Discord'u tarayıcıda açan küçük bir yerel proxy. Python ile yazıldı, harici kütüphane kullanmaz.
 
 ## Kullanım
 
 ### Kurulumsuz (.exe)
 
-[Releases](https://github.com/girginos/discord-proxy/releases) sayfasından `discord-proxy.exe` dosyasını indir ve çift tıkla. Python gerekmez; Chrome veya Edge yeterlidir. Discord ayrı bir pencerede açılır. Siyah pencere açık kalmalı.
+[Releases](https://github.com/girginos/discord-proxy/releases) sayfasından `discord-proxy.exe` dosyasını indir ve çift tıkla. Python gerekmez; Chrome veya Edge yeterlidir. Küçük bir program penceresi açılır, bağlantı kurulunca Discord kendiliğinden gelir. Discord'u kullanırken program penceresini kapatma, küçültebilirsin.
 
 Dosya imzasız olduğu için Windows SmartScreen uyarı gösterebilir. İstersen aşağıdaki gibi kaynaktan çalıştırabilir veya `.exe`'yi kendin derleyebilirsin.
 
 ### Kaynaktan
 
-Gerekenler: Windows, Python 3.11+ ve Chrome veya Edge. `Discord-Ac.bat` dosyasına çift tıkla.
+Gerekenler: Windows, Python 3.11+ ve Chrome veya Edge. `Discord-Ac.bat` dosyasına çift tıkla; siyah pencere açık kalmalı. Program penceresiyle açmak için `python discord_pencere.py` çalıştır.
 
 Komut satırından:
 
@@ -26,12 +26,12 @@ python discord_proxy.py --test   # bağlantıları sına ve çık
 
 ```
 pip install pyinstaller
-pyinstaller --onefile --console --noupx --name discord-proxy --version-file surum.txt discord_proxy.py
+pyinstaller --onefile --windowed --noupx --name discord-proxy --version-file surum.txt discord_pencere.py
 ```
 
 ## Sorun bildirme
 
-`discord-proxy.exe --test` (veya `python discord_proxy.py --test`) çıktısını ve internet sağlayıcının adını paylaş.
+Programda **Bağlantıyı test et**'e, bitince **Sonucu kopyala**'ya bas. Sonucu ve internet sağlayıcının adını paylaş. Kaynaktan çalıştırıyorsan: `python discord_proxy.py --test`
 
 ## Nasıl çalışır?
 
